@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no">
+<title>Жесты — Управление</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#000; touch-action:none; font-family:'Courier New',monospace; }
+  video { position:absolute; width:1px; height:1px; opacity:0; pointer-events:none; }
+  canvas { position:absolute; top:0; left:0; width:100%; height:100%; display:block; }
+
+  #hud { position:fixed; top:0; left:0; padding:10px; pointer-events:none; z-index:10; }
+  #fps    { color:#0f0; font-size:12px; text-shadow:0 0 6px #0f0; }
+  #status { color:#0ff; font-size:12px; margin-top:3px; text-shadow:0 0 6px #0ff; }
+  #ws     { font-size:11px; margin-top:3px; }
+
+  /* Большой индикатор жеста по центру */
+  #gestureBox {
+    position:fixed; bottom:100px; left:50%; transform:translateX(-50%);
+    background:rgba(0,0,0,0.85); border:2px solid #0f0;
+    padding:14px 28px; text-align:center; pointer-events:none; z-index:20;
+    min-width:220px;
+  }
+  #gestureIcon { font-size:38px; display:block; }
+  #gestureName { color:#0f0; font-size:15px; margin-top:4px; text-shadow:0 0 8px #0f0; letter-spacing:2px; }
+
+  /* Фонарик статус */
+  #flashStatus {
+    position:fixed; top:50%; left:50%; transform:translate(-50%,-50%);
+    font-size:60px; pointer-events:none; z-index:15;
+    opacity:0; transition:opacity 0.4s;
+  }
+  #flashStatus.show { opacity:1; }
+
+  #controls {
+    position:fixed; bottom:16px; left:50%; transform:translateX(-50%);
+    display:flex; gap:8px; z-index:20;
+  }
+  button {
+    background:rgba(0,0,0,0.85); border:1px solid #0f0; color:#0f0;
+    padding:9px 14px; font-family:'Courier New'; font-size:11px;
+    cursor:pointer; touch-action:manipulation;
+    -webkit-tap-highlight-color:transparent;
+  }
+  button:active { background:#0f0; color:#000; }
+
+  /* Мини-подсказка жестов */
+  #tips {
+    position:fixed; top:10px; right:10px;
+    background:rgba(0,0,0,0.7); border:1px solid #333;
+    padding:8px; font-size:10px; color:#888; pointer-events:none; z-index:10;
+    line-height:1.8;
+  }
+</style>
+</head>
+<body>
+<video id="video" autoplay playsinline muted></video>
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <div id="fps">FPS: --</div>
+  <div id="status">⟳ Подключение...</div>
+  <div id="ws"></div>
+</div>
+
+<div id="tips">
+  ☝️ 1 палец = ВКРЫТЬ<br>
+  ✌️ 2 пальца = ВЫКЛЮЧИТЬ<br>
+  🤟 3 пальца = МИГАТЬ<br>
+  ✊ Кулак = СТОП
+</div>
+
+<div id="gestureBox">
+  <span id="gestureIcon">✋</span>
+  <div id="gestureName">НАВЕДИ РУКУ</div>
+</div>
+
+<div id="flashStatus" id="flashStatus">💡</div>
+
+<div id="controls">
+  <button onclick="switchCam()">📷 КАМЕРА</button>
+  <button onclick="sendCmd('on')">💡 ВКЛ</button>
+  <button onclick="sendCmd('off')">🌑 ВЫКЛ</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script>
+// ═══════════════════════════
+//  УНИКАЛЬНАЯ КОМНАТА
+//  Поменяй это слово на своё! (любое слово латиницей)
+const ROOM = 'flashroom_XK9Z';
+// ═══════════════════════════
+
+const video   = document.getElementById('video');
+const canvas  = document.getElementById('c');
+const ctx     = canvas.getContext('2d');
+const fpsEl   = document.getElementById('fps');
+const statusEl= document.getElementById('status');
+const wsEl    = document.getElementById('ws');
+const gestIcon= document.getElementById('gestureIcon');
+const gestName= document.getElementById('gestureName');
+const flashEl = document.getElementById('flashStatus');
+
+let W=640, H=480, facing='user';
+let currentStream=null, mpCam=null;
+let fc=0, fpsT=0;
+
+// ─── WebSocket через бесплатный брокер ───
+// Используем wss://socketsbay.com — бесплатный публичный WS
+let ws = null;
+let wsConnected = false;
+
+function connectWS() {
+  wsEl.textContent = '🔌 Подключение к серверу...';
+  wsEl.style.color = '#ff0';
+
+  // Бесплатный публичный WebSocket сервер
+  ws = new WebSocket(`wss://socketsbay.com/wss/v2/1/demo/`);
+
+  ws.onopen = () => {
+    wsConnected = true;
+    wsEl.textContent = '✅ Сервер подключён';
+    wsEl.style.color = '#0f0';
+    // Отправляем приветствие с именем комнаты
+    ws.send(JSON.stringify({ room: ROOM, type: 'controller_hello' }));
+  };
+
+  ws.onclose = () => {
+    wsConnected = false;
+    wsEl.textContent = '❌ Соединение потеряно — переподключение...';
+    wsEl.style.color = '#f00';
+    setTimeout(connectWS, 3000);
+  };
+
+  ws.onerror = () => {
+    wsEl.textContent = '⚠️ Ошибка WS';
+    wsEl.style.color = '#f80';
+  };
+}
+
+function sendCmd(cmd) {
+  if (!wsConnected || !ws) return;
+  ws.send(JSON.stringify({ room: ROOM, type: 'flashlight', cmd }));
+
+  // Визуальный отклик
+  flashEl.textContent = cmd === 'on' ? '💡' : cmd === 'off' ? '🌑' : '⚡';
+  flashEl.classList.add('show');
+  setTimeout(() => flashEl.classList.remove('show'), 800);
+}
+
+// ─── Hand skeleton ───────────────────────
+const HAND_CONN = [
+  [0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+  [5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],
+  [13,17],[0,17],[17,18],[18,19],[19,20],
+];
+
+function countFingers(lms) {
+  let n = 0;
+  [[8,6],[12,10],[16,14],[20,18]].forEach(([t,p]) => {
+    if (lms[t].y < lms[p].y) n++;
+  });
+  return n;
+}
+
+// ─── Gesture state ───────────────────────
+let lastGesture = null;
+let gestureCooldown = 0;
+let gestureHoldFrames = 0;
+const HOLD_NEEDED = 12; // держать жест N кадров чтобы сработало
+
+function applyGesture(fingers) {
+  let icon='✋', name='УБЕРИ РУКУ', cmd=null;
+
+  if (fingers === 0) { icon='✊'; name='КУЛАК — СТОП'; cmd=null; }
+  else if (fingers === 1) { icon='☝️'; name='ВКЛЮЧИТЬ ФОНАРИК'; cmd='on'; }
+  else if (fingers === 2) { icon='✌️'; name='ВЫКЛЮЧИТЬ ФОНАРИК'; cmd='off'; }
+  else if (fingers === 3) { icon='🤟'; name='МИГАТЬ'; cmd='blink'; }
+  else { icon='🖐'; name=`${fingers} ПАЛЬЦЕВ`; cmd=null; }
+
+  gestIcon.textContent = icon;
+  gestName.textContent = name;
+
+  // Срабатывает только если жест удерживается HOLD_NEEDED кадров
+  if (fingers === lastGesture) {
+    gestureHoldFrames++;
+    if (gestureHoldFrames === HOLD_NEEDED && cmd && gestureCooldown === 0) {
+      sendCmd(cmd);
+      gestureCooldown = 40; // не срабатывать снова 40 кадров
+    }
+  } else {
+    gestureHoldFrames = 0;
+    lastGesture = fingers;
+  }
+
+  if (gestureCooldown > 0) gestureCooldown--;
+}
+
+// ─── MediaPipe ───────────────────────────
+let lastHands = null;
+
+const mpHands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+});
+mpHands.setOptions({ maxNumHands:1, modelComplexity:0, minDetectionConfidence:0.72, minTrackingConfidence:0.65 });
+mpHands.onResults(r => { lastHands = r; draw(); });
+
+// ─── Camera ──────────────────────────────
+async function startCamera(f) {
+  facing = f;
+  if (mpCam) { mpCam.stop(); mpCam=null; }
+  if (currentStream) currentStream.getTracks().forEach(t=>t.stop());
+  try {
+    currentStream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:f, width:{ideal:640}, height:{ideal:480} }
+    });
+    video.srcObject = currentStream;
+    await new Promise(r=>{video.onloadedmetadata=r;});
+    video.play();
+    W = video.videoWidth||640; H = video.videoHeight||480;
+    canvas.width=W; canvas.height=H;
+    mpCam = new Camera(video,{
+      onFrame:async()=>{ await mpHands.send({image:video}); },
+      width:W, height:H,
+    });
+    mpCam.start();
+    statusEl.textContent='✅ Камера работает';
+  } catch(e) {
+    statusEl.textContent='❌ НЕТ КАМЕРЫ (нужен HTTPS)';
+  }
+}
+function switchCam() { facing=facing==='user'?'environment':'user'; startCamera(facing); }
+
+// ─── Draw ─────────────────────────────────
+function draw() {
+  fc++;
+  const now=performance.now();
+  if(now-fpsT>=1000){fpsEl.textContent=`FPS: ${fc}`;fc=0;fpsT=now;}
+
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  if(facing==='user'){ctx.translate(W,0);ctx.scale(-1,1);}
+  ctx.drawImage(video,0,0,W,H);
+  ctx.restore();
+
+  if(lastHands?.multiHandLandmarks?.length){
+    const lms = lastHands.multiHandLandmarks[0];
+    const kps = lms.map(lm=>({
+      x: facing==='user'?(1-lm.x)*W:lm.x*W,
+      y: lm.y*H
+    }));
+
+    // Скелет
+    HAND_CONN.forEach(([a,b])=>{
+      ctx.beginPath();
+      ctx.moveTo(kps[a].x,kps[a].y);
+      ctx.lineTo(kps[b].x,kps[b].y);
+      ctx.strokeStyle='#00ff88'; ctx.lineWidth=2.5; ctx.globalAlpha=0.85; ctx.stroke();
+    });
+    kps.forEach((kp,i)=>{
+      const isTip=[4,8,12,16,20].includes(i);
+      ctx.beginPath();
+      ctx.arc(kp.x,kp.y,isTip?7:4,0,Math.PI*2);
+      ctx.fillStyle=isTip?'#ffff00':'#00ff88';
+      ctx.globalAlpha=1; ctx.fill();
+    });
+    ctx.globalAlpha=1;
+
+    // Полоска прогресса удержания жеста
+    if(gestureHoldFrames > 0 && gestureHoldFrames < HOLD_NEEDED) {
+      const prog = gestureHoldFrames / HOLD_NEEDED;
+      const bw = W * 0.6;
+      const bx = (W-bw)/2;
+      const by = H - 160;
+      ctx.fillStyle='rgba(0,0,0,0.6)';
+      ctx.fillRect(bx,by,bw,10);
+      ctx.fillStyle='#0f0';
+      ctx.fillRect(bx,by,bw*prog,10);
+      ctx.strokeStyle='#0f0'; ctx.lineWidth=1;
+      ctx.strokeRect(bx,by,bw,10);
+    }
+
+    applyGesture(countFingers(lms));
+
+  } else {
+    gestIcon.textContent='✋';
+    gestName.textContent='НАВЕДИ РУКУ';
+    gestureHoldFrames=0; lastGesture=null;
+  }
+}
+
+// ─── Start ────────────────────────────────
+connectWS();
+startCamera('user');
+</script>
+</body>
+</html>
